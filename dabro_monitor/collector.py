@@ -8,7 +8,8 @@ from ipaddress import IPv4Address
 from pathlib import Path
 
 from .config import positive_env
-from .docker_metrics import docker_ps
+from .collector_api import CollectorServer
+from .docker_metrics import DOCKER_SOCKET, docker_ps, vpn_status
 from .snapshot import Snapshot, write_snapshot
 
 PROC = Path("/host/proc")
@@ -169,13 +170,20 @@ def lan_ipv4(interface: str) -> str | None:
 
 def collect(interval: float, interface: str, cpu_window: float, docker_limit: int) -> None:
     history = CpuHistory(cpu_window)
+    proxy_url = os.environ.get("VPN_PROXY_URL", "http://127.0.0.1:18080")
+    proxy_container = os.environ.get("VPN_CONTAINER_NAME", "shared-vpn-vpn-proxy-1")
+    vpn = None
+    next_vpn_check = 0.0
     LOGGER.info("Сбор метрик запущен, интервал %g с.", interval)
     while True:
         started_at = time.monotonic()
         cpu, average, average_seconds = history.sample(started_at, cpu_counters(PROC))
         used, total = memory_usage(PROC)
         disk_used, disk_total = disk_usage(Path("/host/disk"))
-        docker_running, containers = docker_ps(Path("/host/docker.sock"), docker_limit)
+        docker_running, containers = docker_ps(DOCKER_SOCKET, docker_limit)
+        if started_at >= next_vpn_check:
+            vpn = vpn_status(DOCKER_SOCKET, proxy_container, proxy_url)
+            next_vpn_check = started_at + 60
         write_snapshot(Snapshot(
             measured_at=started_at,
             temperature_c=cpu_temperature(HWMON),
@@ -190,6 +198,7 @@ def collect(interval: float, interface: str, cpu_window: float, docker_limit: in
             disk_total_bytes=disk_total,
             docker_running=docker_running,
             docker_containers=containers,
+            vpn=vpn,
         ))
         time.sleep(max(0, interval - (time.monotonic() - started_at)))
 
@@ -204,7 +213,8 @@ def main() -> None:
             raise ValueError("Укажите целый DOCKER_LIST_LIMIT от 1 до 20.")
     except ValueError as error:
         raise SystemExit(str(error)) from None
-    collect(interval, os.environ.get("LAN_INTERFACE", "").strip(), cpu_window, int(docker_limit))
+    with CollectorServer():
+        collect(interval, os.environ.get("LAN_INTERFACE", "").strip(), cpu_window, int(docker_limit))
 
 
 if __name__ == "__main__":

@@ -44,7 +44,7 @@ def user_ids_env(name: str) -> frozenset[int]:
 @dataclass(frozen=True)
 class TelegramConfig:
     token: str
-    proxy_url: str
+    proxy_url: str | None
 
     @classmethod
     def from_env(cls) -> "TelegramConfig":
@@ -56,7 +56,9 @@ class TelegramConfig:
         except TokenValidationError:
             raise ValueError("Проверьте BOT_TOKEN в конфигурации Compose.") from None
 
-        proxy_url = required_env("TELEGRAM_PROXY_URL")
+        proxy_url = os.environ.get("TELEGRAM_PROXY_URL", "http://vpn-proxy:8080").strip()
+        if not proxy_url:
+            return cls(token, None)
         try:
             proxy = urlsplit(proxy_url)
             if proxy.scheme != "http" or not proxy.hostname or not proxy.port:
@@ -89,14 +91,39 @@ class RebootConfig:
 
 
 @dataclass(frozen=True)
+class CraftyConfig:
+    url: str = ""
+    token: str = ""
+    ca_file: str = ""
+    operators: frozenset[int] = frozenset()
+
+    @classmethod
+    def from_env(cls, allowed: frozenset[int]) -> "CraftyConfig":
+        url = os.environ.get("CRAFTY_BASE_URL", "").strip().rstrip("/")
+        token = os.environ.get("CRAFTY_TOKEN", "").strip()
+        ca_file = os.environ.get("CRAFTY_CA_FILE", "").strip()
+        operators = user_ids_env("CRAFTY_CONTROL_USER_IDS")
+        if url:
+            parts = urlsplit(url)
+            if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+                    or parts.path or parts.query or parts.fragment):
+                raise ValueError("CRAFTY_BASE_URL должен содержать HTTPS origin.")
+        if (token or operators or ca_file) and not url:
+            raise ValueError("Укажите CRAFTY_BASE_URL.")
+        if not operators <= allowed:
+            raise ValueError("CRAFTY_CONTROL_USER_IDS должны входить в ALLOWED_USER_IDS.")
+        return cls(url, token, ca_file, operators)
+
+
+@dataclass(frozen=True)
 class MonitorConfig:
     group_chat_id: int
     allowed_user_ids: frozenset[int]
     interval: float
     alert_c: float
     rearm_c: float
-    startup_wait: float
     reboot: RebootConfig = RebootConfig()
+    crafty: CraftyConfig = CraftyConfig()
 
     @classmethod
     def from_env(cls) -> "MonitorConfig":
@@ -115,6 +142,7 @@ class MonitorConfig:
 
         return cls(
             group_chat_id, allowed_user_ids, positive_env("SAMPLE_INTERVAL_SECONDS"),
-            alert_c, rearm_c, positive_env("STARTUP_IP_WAIT_SECONDS"),
+            alert_c, rearm_c,
             RebootConfig.from_env(allowed_user_ids),
+            CraftyConfig.from_env(allowed_user_ids),
         )

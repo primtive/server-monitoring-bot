@@ -28,6 +28,7 @@ class Snapshot:
     disk_total_bytes: int | None = None
     docker_running: int | None = None
     docker_containers: list[ContainerSummary] | None = None
+    vpn: dict[str, str | bool | float | None] | None = None
 
 
 def write_snapshot(snapshot: Snapshot, path: Path = SNAPSHOT_PATH) -> None:

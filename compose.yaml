@@ -18,6 +18,8 @@ services:
       LAN_INTERFACE: ""
       CPU_AVERAGE_SECONDS: "300"
       DOCKER_LIST_LIMIT: "10"
+      VPN_PROXY_URL: "http://127.0.0.1:18080"
+      VPN_CONTAINER_NAME: "shared-vpn-vpn-proxy-1"
     volumes:
       - /proc/stat:/host/proc/stat:ro
       - /proc/meminfo:/host/proc/meminfo:ro
@@ -46,7 +48,10 @@ services:
       SAMPLE_INTERVAL_SECONDS: *sample_interval
       TEMPERATURE_ALERT_C: "50"
       TEMPERATURE_REARM_C: "47"
-      STARTUP_IP_WAIT_SECONDS: "60"
+      CRAFTY_BASE_URL: ""
+      CRAFTY_TOKEN: ""
+      CRAFTY_CA_FILE: ""
+      CRAFTY_CONTROL_USER_IDS: ""
       REBOOT_USER_IDS: ""
       REBOOT_SOCKET: ""
       REBOOT_CONFIRM_SECONDS: "60"

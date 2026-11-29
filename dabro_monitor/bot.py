@@ -4,6 +4,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+import aiohttp
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatType
@@ -19,19 +20,21 @@ from aiogram.exceptions import (
 )
 from aiogram.filters import Command, CommandObject
 from aiogram.methods import TelegramMethod
-from aiogram.types import BotCommand, Message
+from aiogram.types import (
+    BotCommand, BotCommandScopeChat, EphemeralMessageParameters, Message, ReplyParameters,
+)
 from aiohttp_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
 
 from .config import MonitorConfig, TelegramConfig
+from .crafty import CraftyClient
+from .dashboard import Dashboard, SECTIONS
 from .reboot import can_reboot, reboot_router
 from .render import (
     format_cpu,
     format_disk,
     format_docker,
-    format_docker_ps,
     format_ip,
     format_memory,
-    format_status,
     format_temperature,
     format_uptime,
 )
@@ -40,7 +43,6 @@ from .snapshot import read_snapshot
 LOGGER = logging.getLogger(__name__)
 GROUP_TYPES = {ChatType.GROUP, ChatType.SUPERGROUP}
 METRICS = {
-    "status": ("Состояние сервера", format_status),
     "cpu": ("Текущая и средняя загрузка CPU, температура", format_cpu),
     "temp": ("Температура CPU", format_temperature),
     "mem": ("Занятая и общая RAM", format_memory),
@@ -48,15 +50,15 @@ METRICS = {
     "uptime": ("Аптайм сервера", format_uptime),
     "ip": ("LAN-адрес сервера", format_ip),
     "docker": ("Число запущенных контейнеров", format_docker),
-    "ps": ("Краткий список запущенных контейнеров", format_docker_ps),
 }
 COMMANDS = [
+    *(BotCommand(command=name, description=description) for name, description in SECTIONS.items()),
     *(BotCommand(command=name, description=description) for name, (description, _) in METRICS.items()),
     BotCommand(command="help", description="Список команд"),
     BotCommand(command="start", description="Открыть мониторинг"),
 ]
 HELP_TEXT = "Dabro · Мониторинг\n\n" + "\n".join(
-    f"/{name} — {description}" for name, (description, _) in METRICS.items()
+    (f"/{item.command} — {item.description}" for item in COMMANDS if item.command not in ("start", "help"))
 )
 
 
@@ -87,23 +89,44 @@ def is_allowed(message: Message, config: MonitorConfig) -> bool:
     return False
 
 
-def dispatcher_for(config: MonitorConfig) -> Dispatcher:
+def dispatcher_for(config: MonitorConfig, crafty: CraftyClient | None = None) -> Dispatcher:
     dispatcher = Dispatcher()
     dispatcher.message.filter(lambda message: is_allowed(message, config))
 
-    @dispatcher.message(Command("start", "help"))
+    async def answer_metric(message: Message, text: str) -> None:
+        if message.chat.type in GROUP_TYPES:
+            if not message.ephemeral_message_id or not message.from_user:
+                await dashboard.show(message, message.from_user.id if message.from_user else 0, "status")
+                return
+            try:
+                await message.bot.send_message(
+                    chat_id=message.chat.id, text=text,
+                    ephemeral_message_parameters=EphemeralMessageParameters(receiver_user_id=message.from_user.id),
+                    reply_parameters=ReplyParameters(ephemeral_message_id=message.ephemeral_message_id),
+                )
+            except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound):
+                return
+        else:
+            await message.answer(text)
+
+    @dispatcher.message(Command("help"))
     async def help_command(message: Message) -> None:
         help_text = HELP_TEXT
         if message.from_user and can_reboot(config.reboot, message.chat, message.from_user.id):
             help_text += "\n/reboot — Перезагрузка сервера с подтверждением"
-        await message.answer(help_text)
+        await answer_metric(message, help_text)
 
     @dispatcher.message(Command(*METRICS, ignore_case=True))
     async def metric_command(message: Message, command: CommandObject) -> None:
         _, format_metric = METRICS[command.command.lower()]
-        await message.answer(format_metric(read_snapshot(config.interval * 3)))
+        if message.chat.type in GROUP_TYPES and not message.ephemeral_message_id:
+            await dashboard.show(message, message.from_user.id if message.from_user else 0, "status")
+            return
+        await answer_metric(message, format_metric(read_snapshot(config.interval * 3)))
 
     dispatcher.include_router(reboot_router(config.reboot))
+    dashboard = Dashboard(config, lambda: read_snapshot(config.interval * 3), crafty)
+    dispatcher.include_router(dashboard.router())
     return dispatcher
 
 
@@ -129,18 +152,6 @@ async def notify_group(bot: Bot, group_chat_id: int, text: str) -> None:
     except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound) as error:
         LOGGER.error("Сообщение в группу не доставлено (%s). Проверьте ID и права бота.",
                      type(error).__name__)
-
-
-async def announce_startup(bot: Bot, config: MonitorConfig) -> None:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + config.startup_wait
-    while True:
-        snapshot = read_snapshot(config.interval * 3)
-        time_left = deadline - loop.time()
-        if (snapshot and snapshot.lan_ipv4) or time_left <= 0:
-            break
-        await asyncio.sleep(min(1, time_left))
-    await notify_group(bot, config.group_chat_id, f"Dabro · Бот запущен\n\n{format_ip(snapshot)}")
 
 
 @dataclass
@@ -188,14 +199,30 @@ async def deliver_alerts(bot: Bot, config: MonitorConfig, alerts: asyncio.Queue[
 
 
 async def run_bot(bot: Bot, config: MonitorConfig) -> None:
+    async with aiohttp.ClientSession(trust_env=False) as session:
+        try:
+            crafty = CraftyClient(config.crafty, session) if config.crafty.url else None
+        except (OSError, ValueError):
+            LOGGER.warning("Не удалось загрузить TLS-сертификат Crafty.")
+            crafty = None
+        await poll(bot, config, crafty)
+
+
+async def poll(bot: Bot, config: MonitorConfig, crafty: CraftyClient | None) -> None:
     await retry_telegram(bot.me)
     await retry_telegram(bot.delete_webhook)
     await retry_telegram(lambda: bot.set_my_commands(COMMANDS))
-    dispatcher = dispatcher_for(config)
+    group_commands = [item.model_copy(update={"is_ephemeral": True}) for item in COMMANDS]
+    try:
+        await retry_telegram(lambda: bot.set_my_commands(
+            group_commands, scope=BotCommandScopeChat(chat_id=config.group_chat_id),
+        ))
+    except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound):
+        LOGGER.warning("Telegram не зарегистрировал команды группы. Доступна кнопка персонального ответа.")
+    dispatcher = dispatcher_for(config, crafty)
     alerts: asyncio.Queue[float] = asyncio.Queue(maxsize=1)
     async with asyncio.TaskGroup() as tasks:
         background = (
-            tasks.create_task(announce_startup(bot, config)),
             tasks.create_task(watch_temperature(config, alerts)),
             tasks.create_task(deliver_alerts(bot, config, alerts)),
         )

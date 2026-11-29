@@ -14,22 +14,24 @@ from unittest.mock import AsyncMock, patch
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramNetworkError
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetMe, SendMessage
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetMe, SendMessage, SendRichMessage, SendWidget
 from aiogram.types import BotFullInfo, Message, Update
 
 from dabro_monitor.bot import (
-    TelegramProxySession, TemperatureAlarm, announce_startup, dispatcher_for, format_status,
+    TelegramProxySession, TemperatureAlarm, dispatcher_for, poll,
     notify_group,
 )
 from dabro_monitor.collector import (
     CpuHistory, cpu_counters, cpu_temperature, cpu_usage, disk_usage, lan_ipv4, memory_usage,
 )
-from dabro_monitor.config import MonitorConfig, RebootConfig
-from dabro_monitor.docker_metrics import docker_ps
+from dabro_monitor.config import CraftyConfig, MonitorConfig, RebootConfig
+from dabro_monitor.docker_metrics import decode_logs, docker_ps
+from dabro_monitor.dashboard import WIDGET_HTML
+from dabro_monitor.render import format_status
 from dabro_monitor.reboot import request_reboot
 from dabro_monitor.snapshot import Snapshot, read_snapshot, write_snapshot
 
-CONFIG = MonitorConfig(-10012345, frozenset({42}), 15, 50, 47, 0)
+CONFIG = MonitorConfig(-10012345, frozenset({42}), 15, 50, 47)
 TEST_TOKEN = "123456:TEST_TOKEN"
 
 
@@ -46,6 +48,14 @@ def sample(**changes):
 
 
 class CollectorTest(unittest.TestCase):
+    def test_docker_logs_decodes_both_docker_stream_formats(self):
+        def frame(stream, text):
+            return bytes((stream, 0, 0, 0)) + len(text).to_bytes(4, "big") + text
+
+        first, second = b"stdout\n", b"stderr\n"
+        self.assertEqual(decode_logs(frame(1, first) + frame(2, second), False), "stdout\nstderr\n")
+        self.assertEqual(decode_logs(first + second, True), "stdout\nstderr\n")
+
     def test_disk_used_and_total(self):
         with tempfile.TemporaryDirectory() as directory:
             stats = os.statvfs(directory)
@@ -176,13 +186,15 @@ class RecordingSession(AiohttpSession):
             return BotFullInfo.model_construct(
                 id=bot.id, is_bot=True, first_name="Dabro", username="DabroTestBot",
             )
-        if isinstance(method, SendMessage):
-            self.messages.append((method.chat_id, method.text))
+        if isinstance(method, (SendMessage, SendWidget, SendRichMessage)):
+            chat_id = method.chat_id or CONFIG.group_chat_id
+            content = method.text if isinstance(method, SendMessage) else (method.caption if isinstance(method, SendWidget) else method.rich_message.html)
+            self.messages.append((chat_id, content))
             return Message.model_validate({
                 "message_id": len(self.messages),
                 "date": 0,
                 "chat": {
-                    "id": method.chat_id, "type": "private" if method.chat_id > 0 else "supergroup",
+                    "id": chat_id, "type": "private" if chat_id > 0 else "supergroup",
                 },
             }, context={"bot": bot})
         if isinstance(method, (AnswerCallbackQuery, EditMessageText)):
@@ -191,11 +203,12 @@ class RecordingSession(AiohttpSession):
 
 
 class BotTest(unittest.IsolatedAsyncioTestCase):
-    async def feed_message(self, dispatcher, bot, chat_id, chat_type, user_id, text):
+    async def feed_message(self, dispatcher, bot, chat_id, chat_type, user_id, text, ephemeral_id=None):
         update = Update.model_validate({
             "update_id": 1,
             "message": {
                 "message_id": 100,
+                "ephemeral_message_id": ephemeral_id,
                 "date": 1,
                 "chat": {"id": chat_id, "type": chat_type},
                 "from": {"id": user_id, "is_bot": False, "first_name": "Test"},
@@ -232,14 +245,13 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             ],
         )
         commands = {
-            "/status": "Диск: 8.0 / 16.0 ГиБ (50%)",
+            "/status": "Диск · 8.0 / 16.0 ГиБ (50%)",
             "/cpu": "Средняя за 5 мин: 17%",
             "/temp": "50 °C",
             "/mem": "4.0 / 16.0 ГиБ",
             "/disk": "8.0 / 16.0 ГиБ",
             "/uptime": "1 д 2 ч",
             "/docker": "Контейнеров запущено: 2",
-            "/ps": "bot · bot:latest · Up 1 minute\n… и ещё 1",
         }
         async with session:
             bot = Bot(TEST_TOKEN, session=session)
@@ -341,21 +353,89 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [chat_id for chat_id, _ in session.messages], [CONFIG.group_chat_id, 42, 42],
         )
-        self.assertIn("Температура CPU: 50 °C", session.messages[0][1])
+        self.assertEqual(session.messages[0][1], "Открыть Dabro")
         self.assertIn("192.168.1.20", session.messages[1][1])
         self.assertIn("/status", session.messages[2][1])
 
-    async def test_startup_sends_address_to_group_and_handles_unavailable_ip(self):
+    async def test_poll_start_has_no_startup_message_and_registers_ephemeral_commands(self):
+        bot = AsyncMock()
+        dispatcher = AsyncMock()
+        with patch("dabro_monitor.bot.dispatcher_for", return_value=dispatcher), patch(
+            "dabro_monitor.bot.watch_temperature", new_callable=AsyncMock,
+        ), patch("dabro_monitor.bot.deliver_alerts", new_callable=AsyncMock):
+            await poll(bot, CONFIG, None)
+        bot.send_message.assert_not_awaited()
+        self.assertEqual(bot.set_my_commands.await_count, 2)
+        commands = bot.set_my_commands.await_args.args[0]
+        self.assertTrue(all(command.is_ephemeral for command in commands))
+
+    async def test_widget_and_ephemeral_status_payloads(self):
+        import zlib
         session = RecordingSession()
         async with session:
             bot = Bot(TEST_TOKEN, session=session)
-            for snapshot in (sample(), None):
-                with patch("dabro_monitor.bot.read_snapshot", return_value=snapshot):
-                    await announce_startup(bot, CONFIG)
-        self.assertEqual(session.messages, [
-            (CONFIG.group_chat_id, "Dabro · Бот запущен\n\nLAN IPv4: 192.168.1.20"),
-            (CONFIG.group_chat_id, "Dabro · Бот запущен\n\nLAN IPv4: нет данных"),
-        ])
+            dispatcher = dispatcher_for(CONFIG)
+            with patch("dabro_monitor.bot.read_snapshot", return_value=sample()):
+                await self.feed_message(dispatcher, bot, 42, "private", 42, "/status")
+                widget = session.requests[-1]
+                self.assertIsInstance(widget, SendWidget)
+                self.assertIn("192.168.1.20", widget.caption)
+                self.assertLessEqual(len(zlib.compress(WIDGET_HTML.encode(), 9)), 4096)
+                await self.feed_message(
+                    dispatcher, bot, CONFIG.group_chat_id, "supergroup", 99, "/status", 17,
+                )
+                rich = session.requests[-1]
+                self.assertIsInstance(rich, SendRichMessage)
+                self.assertEqual(rich.reply_parameters.ephemeral_message_id, 17)
+                self.assertEqual(rich.ephemeral_message_parameters.receiver_user_id, 99)
+                self.assertIn("5983589445687841895", rich.rich_message.html)
+
+    async def test_docker_table_and_logs_only_in_authorized_private_chat(self):
+        session = RecordingSession()
+        async with session:
+            bot = Bot(TEST_TOKEN, session=session)
+            dispatcher = dispatcher_for(CONFIG)
+            async def query(operation, **params):
+                if operation == "logs":
+                    return {"name": "bot", "text": "password=example123 <unsafe>", "truncated": False}
+                return {"count": 1, "page": 0, "pages": 1, "rows": [
+                    {"id": "1234abcdef12", "name": "bot", "state": "running", "ports": ["443/tcp"]},
+                ]}
+            with patch("dabro_monitor.dashboard.collector_query", side_effect=query) as read:
+                await self.feed_message(dispatcher, bot, 42, "private", 42, "/ps")
+                self.assertIn("<table>", session.requests[-1].rich_message.html)
+                await self.feed_message(dispatcher, bot, 99, "private", 99, "/start logs_1234abcdef12")
+                await self.feed_callback(
+                    dispatcher, bot, "dash:logs:1234abcdef12", 1, user_id=42,
+                    chat_id=CONFIG.group_chat_id, chat_type="supergroup",
+                )
+                self.assertEqual(read.await_count, 1)
+                await self.feed_message(dispatcher, bot, 42, "private", 42, "/start logs_1234abcdef12")
+                logs = session.requests[-1]
+                self.assertTrue(logs.protect_content)
+                self.assertIn("password=[скрыто]", logs.text)
+                self.assertIn("&lt;unsafe&gt;", logs.text)
+                self.assertNotIn("example123", logs.text)
+
+    async def test_crafty_command_requires_confirmation_and_is_single_use(self):
+        identity = "12121212-1111-2222-3333-444455556666"
+        config = replace(CONFIG, crafty=CraftyConfig("https://crafty.test", operators=frozenset({42})))
+        crafty = AsyncMock()
+        crafty.servers.return_value = [(identity, "Minecraft")]
+        from dabro_monitor.crafty import GameServer
+        crafty.status.return_value = GameServer(identity, "Minecraft", "В сети", "1/10")
+        session = RecordingSession()
+        async with session:
+            bot = Bot(TEST_TOKEN, session=session)
+            dispatcher = dispatcher_for(config, crafty)
+            await self.feed_callback(dispatcher, bot, f"dash:act:restart:{identity}", 1)
+            prompt = session.requests[-1].reply_markup.inline_keyboard[0][0].callback_data
+            crafty.action.assert_not_awaited()
+            await self.feed_callback(dispatcher, bot, prompt, 1, user_id=99)
+            crafty.action.assert_not_awaited()
+            await self.feed_callback(dispatcher, bot, prompt, 1)
+            await self.feed_callback(dispatcher, bot, prompt, 1)
+            crafty.action.assert_awaited_once_with(identity, "restart")
 
     async def test_group_notification_retries_a_temporary_network_error(self):
         send_message = AsyncMock(side_effect=[

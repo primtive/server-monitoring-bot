@@ -7,10 +7,15 @@ services:
       BOT_TOKEN: ""
       GROUP_CHAT_ID: ""
       ALLOWED_USER_IDS: ""
+      # CRAFTY_BASE_URL: "https://crafty.example.org"
+      # CRAFTY_TOKEN: ""
+      # CRAFTY_CA_FILE: "/run/crafty-ca.crt"
+      # CRAFTY_CONTROL_USER_IDS: ""
       # To enable reboot, set both variables and uncomment the bind mount below.
       # REBOOT_USER_IDS: ""
       # REBOOT_SOCKET: "/run/host-control/reboot.sock"
     # volumes:
+    #   - ./crafty-ca.crt:/run/crafty-ca.crt:ro
     #   - type: bind
     #     source: /run/server-monitoring-bot
     #     target: /run/host-control

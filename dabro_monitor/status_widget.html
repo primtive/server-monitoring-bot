@@ -1,0 +1,54 @@
+<style>
+  body { margin: 0; padding: 12px; font: 0.94em system-ui; color: var(--tg-theme-text-color); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  h2 { font-size: 1.1em; margin: 0; }
+  #stamp { color: var(--tg-theme-hint-color); font-size: .79em; margin: 4px 0 12px; }
+  #metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  section { background: var(--tg-theme-secondary-bg-color); padding: 7px; border-radius: 7px; }
+  small { display: block; color: var(--tg-theme-hint-color); }
+  strong { font-size: .88em; overflow-wrap: anywhere; }
+  button { font: inherit; font-size: .8em; border: 0; border-radius: 7px; padding: 6px; color: var(--tg-theme-button-text-color); background: var(--tg-theme-button-color); }
+  #error { color: var(--tg-theme-hint-color); margin-top: 5px; }
+</style>
+<header><h2>Dabro · Система</h2><button id="refresh">Обновить</button></header>
+<p id="stamp"></p>
+<div id="metrics"></div>
+<small id="error"></small>
+<script>
+const widget = TelegramWidget;
+const stamp = document.getElementById("stamp");
+const metrics = document.getElementById("metrics");
+const button = document.getElementById("refresh");
+const error = document.getElementById("error");
+function render(data) {
+  if (!data) return;
+  stamp.textContent = data.measured || "Нет свежих данных";
+  metrics.textContent = "";
+  for (const [label, value] of data.rows || []) {
+    const card = document.createElement("section");
+    const name = document.createElement("small");
+    const reading = document.createElement("strong");
+    name.textContent = label;
+    reading.textContent = value;
+    card.appendChild(name);
+    card.appendChild(reading);
+    metrics.appendChild(card);
+  }
+}
+function renderJSON(raw) {
+  try { render(JSON.parse(raw)); } catch (_) { stamp.textContent = "Нет свежих данных"; }
+}
+renderJSON(widget.chatData);
+button.addEventListener("click", () => {
+  button.disabled = true;
+  error.textContent = "";
+  widget.request("status:refresh").then(answer => {
+    renderJSON(answer.result);
+    button.disabled = false;
+  }, () => {
+    error.textContent = "Не удалось обновить";
+    button.disabled = false;
+  });
+});
+widget.ready();
+</script>
