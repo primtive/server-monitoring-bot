@@ -14,7 +14,7 @@ from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNotFound
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
-    BufferedInputFile, CallbackQuery, EphemeralMessageParameters, InlineKeyboardButton,
+    BufferedInputFile, CallbackQuery, Chat, EphemeralMessageParameters, InlineKeyboardButton,
     InlineKeyboardMarkup, InputRichMessage, Message, ReplyParameters, WidgetQuery,
 )
 
@@ -33,7 +33,6 @@ ICONS = {
     "ps": ("🗂", "5985711305560952789"),
     "crafty": ("🎛", "5987762886884200404"),
     "vpn": ("🛡", "5985846012915224160"),
-    "refresh": ("🔄", "5985452499421630065"),
     "logs": ("📜", "5985817541577019490"),
 }
 SECTIONS = {"status": "Система", "ps": "Контейнеры", "crafty": "Crafty", "vpn": "VPN"}
@@ -78,6 +77,25 @@ class Page:
     headings: tuple[str, ...] = ()
     note: str = ""
     buttons: list[list[InlineKeyboardButton]] = field(default_factory=list)
+    targets: list[str] = field(default_factory=list)
+
+    def widget_data(self) -> str:
+        def clipped(value, limit):
+            raw = str(value).encode()
+            return str(value) if len(raw) <= limit else raw[:limit - 3].decode("utf-8", "ignore") + "…"
+
+        actions = [[item.text, item.url or item.callback_data.removeprefix("dash:")]
+                   for group in self.buttons for item in group if not item.url or len(item.url) <= 256]
+        data = {"section": self.section, "title": clipped(self.title, 80), "note": clipped(self.note, 160),
+                "targets": self.targets, "actions": actions}
+        # Preserve action identifiers when long Unicode names approach Telegram's byte limit.
+        for limit in (80, 48, 24):
+            data["rows"] = [[clipped(value, limit) for value in row] for row in self.rows]
+            payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+            if len(payload.encode()) <= 1024:
+                return payload
+        return json.dumps({"section": self.section, "title": SECTIONS.get(self.section, "Dabro"),
+                           "note": "Данные слишком велики для виджета."}, ensure_ascii=False)
 
     def plain(self) -> str:
         return "\n".join(filter(None, (
@@ -87,9 +105,11 @@ class Page:
 
     def rich(self, icons: bool) -> InputRichMessage:
         title = escape(f"Dabro · {self.title}")
-        glyph, emoji_id = ICONS[self.section]
-        icon = f'<tg-emoji emoji-id="{emoji_id}">{glyph}</tg-emoji>' if icons else glyph
-        html = f"<h3>{icon} {title}</h3>"
+        html = f"<h3>{title}</h3>"
+        if self.section in ICONS:
+            glyph, emoji_id = ICONS[self.section]
+            icon = f'<tg-emoji emoji-id="{emoji_id}">{glyph}</tg-emoji>' if icons else glyph
+            html = f"<h3>{icon} {title}</h3>"
         if self.note:
             html += f"<p>{escape(self.note)}</p>"
         if self.headings and self.rows:
@@ -113,11 +133,17 @@ def button(label: str, route: str, icon: str = "", style: str | None = None) -> 
 
 
 def keyboard(page: Page, icons: bool) -> InlineKeyboardMarkup:
-    navigation = [
-        [button(SECTIONS[name], name, name) for name in ("status", "ps")],
-        [button(SECTIONS[name], name, name) for name in ("crafty", "vpn")],
-    ]
-    rows = [*page.buttons, *navigation]
+    if page.section == "home":
+        rows = [[button(SECTIONS[name], name, name) for name in pair]
+                for pair in (("status", "ps"), ("crafty", "vpn"))]
+        rows.extend(page.buttons)
+    else:
+        choices = [button(row[0], route) for row, route in zip(page.rows, page.targets)]
+        rows = [choices[i:i + 2] for i in range(0, len(choices), 2)]
+        rows.extend(page.buttons)
+        rows.append([button(SECTIONS[page.section], page.section), button("Меню", "home")]
+                    if page.section in SECTIONS and page.title != SECTIONS[page.section]
+                    else [button("Меню", "home")])
     if not icons:
         alternatives = {emoji_id: glyph for glyph, emoji_id in ICONS.values()}
         rows = [[
@@ -171,7 +197,6 @@ class Dashboard:
         data = snapshot_data(self.read_metrics())
         return Page(
             "Система", "status", data["rows"], note=data["measured"] or "Нет свежих данных",
-            buttons=[[button("Обновить", "status", "refresh")]],
         )
 
     def vpn_page(self) -> Page:
@@ -182,10 +207,9 @@ class Dashboard:
         stamp = data.get("checked_at")
         return Page("VPN", "vpn", [
             ("Контейнер", str(data.get("container") or "Нет данных")), ("Telegram через VPN", probe),
-        ], note="Проверка · " + local_time(stamp) if isinstance(stamp, (int, float)) else "",
-            buttons=[[button("Обновить", "vpn", "refresh")]])
+        ], note="Проверка · " + local_time(stamp) if isinstance(stamp, (int, float)) else "")
 
-    async def docker_page(self, route: str, message: Message, user: int) -> Page:
+    async def docker_page(self, route: str, chat: Chat, user: int, bot: Bot) -> Page:
         if route.startswith("container:"):
             identity = route.split(":")[1]
             data = await self.docker("details", id=identity)
@@ -197,14 +221,12 @@ class Dashboard:
                  if data["started"] and not data["started"].startswith("0001-") else "—"),
                 ("Рестартов", str(data["restarts"])),
             ]
-            if self.private(message.chat, user):
+            if self.private(chat, user):
                 logs = button("Логи", f"logs:{identity}", "logs")
             else:
-                me = await message.bot.me()
+                me = await bot.me()
                 logs = InlineKeyboardButton(text="Логи в личке", url=f"https://t.me/{me.username}?start=logs_{identity}")
-            return Page(data["name"], "ps", rows, buttons=[[
-                logs, button("Обновить", route, "refresh"),
-            ]])
+            return Page(data["name"], "ps", rows, buttons=[[logs]])
 
         parts = route.split(":")
         all_containers = len(parts) == 3 and parts[1] == "all"
@@ -214,19 +236,17 @@ class Dashboard:
         number, pages = data["page"], data["pages"]
         rows = [(row["name"][:32], STATE.get(row["state"], row.get("status") or "—")[:32],
                  ", ".join(row["ports"][:3]) or "—") for row in data["rows"]]
-        selectors = [button(row["name"][:25], "container:" + row["id"]) for row in data["rows"]]
+        targets = ["container:" + row["id"] for row in data["rows"]]
         pages_row = [
             button("Назад", f"ps:{view}:{number - 1}") if number else None,
             button("Далее", f"ps:{view}:{number + 1}") if number + 1 < pages else None,
             button("Запущенные" if all_containers else "Все", f"ps:{'running' if all_containers else 'all'}:0"),
-            button("Обновить", f"ps:{view}:{number}", "refresh"),
         ]
         return Page("Контейнеры", "ps", rows, ("Имя", "Статус", "Порты"),
-                    f"{data['count']} контейнеров · {number + 1}/{pages}",
-                    [selectors[index:index + 2] for index in range(0, len(selectors), 2)]
-                    + [[item for item in pages_row if item is not None]])
+                    f"{'Все' if all_containers else 'Запущенные'} · {data['count']}" + (f" · {number + 1}/{pages}" if pages > 1 else ""),
+                    [[item for item in pages_row if item is not None]], targets)
 
-    async def crafty_page(self, route: str, message: Message, user: int) -> Page:
+    async def crafty_page(self, route: str, chat: Chat, user: int) -> Page:
         if self.crafty is None:
             raise CraftyError("Crafty пока не подключён.")
         servers = await self.crafty.servers()
@@ -237,21 +257,20 @@ class Dashboard:
                 raise CraftyError("У бота нет доступа к этому серверу.")
             server = await self.crafty.status(identity, name)
             actions = []
-            if self.private(message.chat, user) and user in self.config.crafty.operators:
+            if self.private(chat, user) and user in self.config.crafty.operators:
                 keys = ("stop", "restart") if server.state == "В сети" else ("start",)
                 if server.state not in ("Запускается / обновляется", "Нет данных"):
                     actions = [button(ACTIONS[key][0], f"act:{key}:{identity}") for key in keys]
             rows = [("Состояние", server.state), ("Игроки", server.players)]
             return Page(server.name, "crafty", rows, buttons=([actions] if actions else []) + [[
-                button("Обновить", route, "refresh"),
                 InlineKeyboardButton(text="Открыть Crafty", url=self.config.crafty.url),
             ]])
 
         parts = route.split(":")
         requested = int(parts[1]) if len(parts) == 2 and parts[1].isascii() and parts[1].isdigit() else 0
-        count = max(1, (len(servers) + 5) // 6)
+        count = max(1, (len(servers) + 2) // 3)
         index = min(requested, count - 1)
-        shown = servers[index * 6:index * 6 + 6]
+        shown = servers[index * 3:index * 3 + 3]
 
         async def safe_status(identity, name):
             try:
@@ -262,33 +281,39 @@ class Dashboard:
         states = await asyncio.gather(*(safe_status(identity, name) for identity, name in shown))
         rows = [(name[:40], state.state if state else "Нет данных", state.players if state else "—")
                 for (_, name), state in zip(shown, states)]
-        selectors = [button(name[:24], "mc:" + identity) for identity, name in shown]
-        pager = [button("Обновить", f"crafty:{index}", "refresh")]
+        targets = ["mc:" + identity for identity, _ in shown]
+        pager = []
         if index:
-            pager.insert(0, button("Назад", f"crafty:{index - 1}"))
+            pager.append(button("Назад", f"crafty:{index - 1}"))
         if index + 1 < count:
-            pager.insert(0, button("Далее", f"crafty:{index + 1}"))
+            pager.append(button("Далее", f"crafty:{index + 1}"))
         return Page("Crafty", "crafty", rows, ("Minecraft", "Статус", "Игроки"),
-                    f"{len(servers)} серверов · {index + 1}/{count}",
-                    [selectors[pos:pos + 2] for pos in range(0, len(selectors), 2)] + [pager])
+                    f"Серверов · {len(servers)}" + (f" · {index + 1}/{count}" if count > 1 else ""),
+                    [pager] if pager else [], targets)
 
-    async def page(self, route: str, message: Message, user: int) -> Page:
+    async def page(self, route: str, chat: Chat, user: int, bot: Bot) -> Page:
         section = route.split(":")[0]
         section = {"container": "ps", "mc": "crafty"}.get(section, section)
         try:
+            if section == "home":
+                page = Page("Меню", "home")
+                if chat.type in GROUP_TYPES:
+                    me = await bot.me()
+                    page.buttons = [[InlineKeyboardButton(text="Виджет в личке", url=f"https://t.me/{me.username}?start=menu")]]
+                return page
             if section == "status":
                 return self.status_page()
             if section == "ps":
-                return await self.docker_page(route, message, user)
+                return await self.docker_page(route, chat, user, bot)
             if section == "crafty":
-                return await self.crafty_page(route, message, user)
+                return await self.crafty_page(route, chat, user)
             if section == "vpn":
                 return self.vpn_page()
         except (CollectorError, CraftyError, TimeoutError) as error:
             note = str(error) or "Сервис не ответил вовремя."
-            buttons = [[button("Обновить", route, "refresh")]]
+            buttons = []
             if section == "crafty" and self.config.crafty.url:
-                buttons[0].append(InlineKeyboardButton(text="Открыть Crafty", url=self.config.crafty.url))
+                buttons.append([InlineKeyboardButton(text="Открыть Crafty", url=self.config.crafty.url)])
             return Page(SECTIONS[section], section, note=note, buttons=buttons)
         return self.status_page()
 
@@ -308,9 +333,15 @@ class Dashboard:
                 }
             else:
                 launcher = page.section
+                if launcher == "home":
+                    me = await bot.me()
+                    return await message.answer("Dabro", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="Виджет в личке", url=f"https://t.me/{me.username}?start=menu"),
+                        button("Меню в группе", "home"),
+                    ]]))
                 return await message.answer(
                     "Открыть Dabro", reply_markup=InlineKeyboardMarkup(
-                        inline_keyboard=[[button(SECTIONS[launcher], launcher)]],
+                        inline_keyboard=[[button(SECTIONS.get(launcher, "Меню"), launcher)]],
                     ),
                 )
         else:
@@ -338,73 +369,63 @@ class Dashboard:
     async def show(self, message: Message, user: int, route: str, callback: CallbackQuery | None = None):
         if message.chat.type in GROUP_TYPES and not callback and not message.ephemeral_message_id:
             return await self.send_page(message, user, Page(SECTIONS.get(route, "Система"), route))
-        if route == "status" and self.private(message.chat, user):
-            page = self.status_page()
-            if callback and message.widget:
-                try:
-                    return await message.bot.edit_message_widget_data(
-                        chat_id=message.chat.id, message_id=message.message_id,
-                        chat_data=json.dumps(snapshot_data(self.read_metrics()), ensure_ascii=False),
-                    )
-                except FORMAT_ERRORS:
-                    pass
-            for icons in (True, False):
-                try:
-                    return await message.bot.send_widget(
-                        chat_id=message.chat.id, html=WIDGET_HTML, height=290, allow_queries=True,
-                        caption=page.plain(), chat_data=json.dumps(snapshot_data(self.read_metrics()), ensure_ascii=False),
-                        reply_markup=keyboard(page, icons),
-                    )
-                except FORMAT_ERRORS:
-                    continue
-        return await self.send_page(message, user, await self.page(route, message, user), callback)
+        page = await self.page(route, message.chat, user, message.bot)
+        if self.private(message.chat, user):
+            try:
+                return await message.bot.send_widget(
+                    chat_id=message.chat.id, message_thread_id=message.message_thread_id,
+                    html=WIDGET_HTML, allow_queries=True, chat_data=page.widget_data(),
+                )
+            except FORMAT_ERRORS:
+                pass
+        return await self.send_page(message, user, page, callback)
 
-    async def logs(self, message: Message, user: int, identity: str):
-        if not self.private(message.chat, user) or not CONTAINER_ID.fullmatch(identity):
+    async def logs(self, chat: Chat, bot: Bot, user: int, identity: str, thread_id: int | None = None):
+        if not self.private(chat, user) or not CONTAINER_ID.fullmatch(identity):
             return
         try:
             data = await self.docker("logs", id=identity)
         except (CollectorError, TimeoutError) as error:
-            return await message.answer(str(error) or "Сборщик не ответил вовремя.")
-        safe = redact_logs(data["text"], message.bot.token, self.config.crafty.token)
+            return await bot.send_message(chat.id, str(error) or "Сборщик не ответил вовремя.")
+        safe = redact_logs(data["text"], bot.token, self.config.crafty.token)
         title = f"Логи · {data['name']}"
         if data["truncated"]:
             title += " · вывод обрезан"
         markup = InlineKeyboardMarkup(inline_keyboard=[[
-            button("Обновить", f"logs:{identity}"), button("Контейнер", f"container:{identity}"),
+            button("Контейнер", f"container:{identity}"),
         ]])
         if len(safe.encode()) < 2800:
-            return await message.answer(
+            return await bot.send_message(chat.id,
                 f"<b>{escape(title)}</b>\n<pre>{escape(safe or 'Нет строк')}</pre>",
-                parse_mode="HTML", protect_content=True, reply_markup=markup,
+                parse_mode="HTML", protect_content=True, reply_markup=markup, message_thread_id=thread_id,
             )
-        return await message.answer_document(
+        return await bot.send_document(chat.id,
             BufferedInputFile(safe.encode()[:65536].decode("utf-8", "ignore").encode(), filename=f"{identity}.txt"),
-            caption=title, protect_content=True, reply_markup=markup,
+            caption=title, protect_content=True, reply_markup=markup, message_thread_id=thread_id,
         )
 
-    async def prompt_action(self, message: Message, user: int, action: str, identity: str):
-        if (not self.private(message.chat, user) or user not in self.config.crafty.operators
+    async def prompt_action(self, chat: Chat, bot: Bot, user: int, action: str, identity: str, thread_id: int | None = None):
+        if (not self.private(chat, user) or user not in self.config.crafty.operators
                 or action not in ACTIONS or self.crafty is None):
             return
         try:
             name = dict(await self.crafty.servers()).get(identity)
         except CraftyError as error:
-            return await message.answer(str(error))
+            return await bot.send_message(chat.id, str(error))
         if name is None:
-            return await message.answer("У бота нет доступа к этому серверу.")
+            return await bot.send_message(chat.id, "У бота нет доступа к этому серверу.")
         now = time.monotonic()
         self.confirmations = {key: value for key, value in self.confirmations.items()
                               if value.deadline > now and value.user != user}
         nonce = secrets.token_urlsafe(12)
-        prompt = await message.answer(
+        prompt = await bot.send_message(chat.id,
             f"{ACTIONS[action][0]} «{name}»? Подтверждение действует 60 секунд.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            message_thread_id=thread_id, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 button("Подтвердить", f"confirm:{nonce}", style="danger"),
                 button("Отмена", f"cancel:{nonce}"),
             ]]),
         )
-        self.confirmations[nonce] = CraftyConfirmation(user, message.chat.id, prompt.message_id, identity, action, time.monotonic() + 60)
+        self.confirmations[nonce] = CraftyConfirmation(user, chat.id, prompt.message_id, identity, action, time.monotonic() + 60)
 
     async def confirm(self, message: Message, user: int, operation: str, nonce: str):
         if not self.private(message.chat, user) or user not in self.config.crafty.operators:
@@ -425,7 +446,7 @@ class Dashboard:
             return await message.edit_text(str(error))
         finally:
             self.crafty_busy.discard(pending.server)
-        page = await self.page("mc:" + pending.server, message, user)
+        page = await self.page("mc:" + pending.server, message.chat, user, message.bot)
         page.note = "Crafty принял команду. Ниже показано текущее состояние."
         try:
             return await message.bot.edit_message_text(
@@ -444,8 +465,8 @@ class Dashboard:
                 return
             user = message.from_user.id
             if command.command.lower() == "start" and command.args and command.args.startswith("logs_"):
-                return await self.logs(message, user, command.args.removeprefix("logs_"))
-            return await self.show(message, user, command.command.lower().replace("start", "status"))
+                return await self.logs(message.chat, message.bot, user, command.args.removeprefix("logs_"), message.message_thread_id)
+            return await self.show(message, user, command.command.lower().replace("start", "home"))
 
         @router.callback_query(F.data.startswith("dash:"))
         async def route_callback(query: CallbackQuery):
@@ -458,20 +479,35 @@ class Dashboard:
             operation = parts[0]
             await query.answer()
             if operation == "logs" and len(parts) == 2:
-                return await self.logs(message, user, parts[1])
+                return await self.logs(message.chat, message.bot, user, parts[1], message.message_thread_id)
             if operation == "act" and len(parts) == 3:
-                return await self.prompt_action(message, user, parts[1], parts[2])
+                return await self.prompt_action(message.chat, message.bot, user, parts[1], parts[2], message.message_thread_id)
             if operation in ("confirm", "cancel") and len(parts) == 2:
                 return await self.confirm(message, user, operation, parts[1])
-            if operation in (*SECTIONS, "container", "mc") and (operation not in ("container", "mc") or len(parts) == 2):
+            if operation in ("home", *SECTIONS, "container", "mc") and (operation not in ("container", "mc") or len(parts) == 2):
                 return await self.show(message, user, route, query)
 
         @router.widget_query()
-        async def refresh_widget(query: WidgetQuery, bot: Bot):
-            if (query.chat is None or not self.private(query.chat, query.from_user.id)
-                    or query.message_id is None or query.data != "status:refresh"):
+        async def navigate_widget(query: WidgetQuery, bot: Bot):
+            user, chat, route = query.from_user.id, query.chat, query.data
+            if chat is None or not self.private(chat, user) or query.message_id is None or query.type.type != "data":
                 return await bot.answer_widget_query(query.id)
-            data = json.dumps(snapshot_data(self.read_metrics()), ensure_ascii=False)
+            if route == "status:refresh":  # Widgets already sent keep their original HTML.
+                data = json.dumps(snapshot_data(self.read_metrics()), ensure_ascii=False)
+            elif route in SECTIONS or re.fullmatch(
+                r"ps:(?:all|running):[0-9]{1,8}|crafty:[0-9]{1,8}|container:[0-9a-f]{12}|mc:[0-9a-f-]{36}", route
+            ):
+                page = await self.page(route, chat, user, bot)
+                data = page.widget_data()
+            elif re.fullmatch(r"logs:[0-9a-f]{12}", route):
+                await self.logs(chat, bot, user, route.split(":")[1])
+                data = json.dumps({"notice": "Ответ в чате"}, ensure_ascii=False)
+            elif re.fullmatch(r"act:(?:start|stop|restart):[0-9a-f-]{36}", route) and user in self.config.crafty.operators:
+                _, action, identity = route.split(":")
+                await self.prompt_action(chat, bot, user, action, identity)
+                data = json.dumps({"notice": "Ответ в чате"}, ensure_ascii=False)
+            else:
+                data = None
             return await bot.answer_widget_query(query.id, data=data)
 
         return router

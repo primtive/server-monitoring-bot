@@ -4,6 +4,7 @@ import os
 import tempfile
 import time
 import unittest
+import zlib
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -14,7 +15,7 @@ from unittest.mock import AsyncMock, patch
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramNetworkError
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetMe, SendMessage, SendRichMessage, SendWidget
+from aiogram.methods import AnswerCallbackQuery, AnswerWidgetQuery, EditMessageText, GetMe, SendMessage, SendRichMessage, SendWidget
 from aiogram.types import BotFullInfo, Message, Update
 
 from dabro_monitor.bot import (
@@ -188,7 +189,7 @@ class RecordingSession(AiohttpSession):
             )
         if isinstance(method, (SendMessage, SendWidget, SendRichMessage)):
             chat_id = method.chat_id or CONFIG.group_chat_id
-            content = method.text if isinstance(method, SendMessage) else (method.caption if isinstance(method, SendWidget) else method.rich_message.html)
+            content = method.text if isinstance(method, SendMessage) else (method.chat_data if isinstance(method, SendWidget) else method.rich_message.html)
             self.messages.append((chat_id, content))
             return Message.model_validate({
                 "message_id": len(self.messages),
@@ -197,7 +198,7 @@ class RecordingSession(AiohttpSession):
                     "id": chat_id, "type": "private" if chat_id > 0 else "supergroup",
                 },
             }, context={"bot": bot})
-        if isinstance(method, (AnswerCallbackQuery, EditMessageText)):
+        if isinstance(method, (AnswerCallbackQuery, AnswerWidgetQuery, EditMessageText)):
             return True
         raise AssertionError(type(method).__name__)
 
@@ -245,7 +246,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             ],
         )
         commands = {
-            "/status": "Диск · 8.0 / 16.0 ГиБ (50%)",
+            "/status": "8.0 / 16.0 ГиБ (50%)",
             "/cpu": "Средняя за 5 мин: 17%",
             "/temp": "50 °C",
             "/mem": "4.0 / 16.0 ГиБ",
@@ -370,7 +371,6 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(command.is_ephemeral for command in commands))
 
     async def test_widget_and_ephemeral_status_payloads(self):
-        import zlib
         session = RecordingSession()
         async with session:
             bot = Bot(TEST_TOKEN, session=session)
@@ -379,7 +379,10 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 await self.feed_message(dispatcher, bot, 42, "private", 42, "/status")
                 widget = session.requests[-1]
                 self.assertIsInstance(widget, SendWidget)
-                self.assertIn("192.168.1.20", widget.caption)
+                self.assertIn(["LAN IPv4", "192.168.1.20"], json.loads(widget.chat_data)["rows"])
+                self.assertIsNone(widget.caption)
+                self.assertIsNone(widget.reply_markup)
+                self.assertLessEqual(len(WIDGET_HTML.encode()), 32768)
                 self.assertLessEqual(len(zlib.compress(WIDGET_HTML.encode(), 9)), 4096)
                 await self.feed_message(
                     dispatcher, bot, CONFIG.group_chat_id, "supergroup", 99, "/status", 17,
@@ -389,6 +392,47 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(rich.reply_parameters.ephemeral_message_id, 17)
                 self.assertEqual(rich.ephemeral_message_parameters.receiver_user_id, 99)
                 self.assertIn("5983589445687841895", rich.rich_message.html)
+
+    async def test_main_widget_navigation_and_access(self):
+        session = RecordingSession()
+        async with session:
+            bot = Bot(TEST_TOKEN, session=session)
+            dispatcher = dispatcher_for(CONFIG)
+
+            async def tap(route, user=42, chat=42, kind="private"):
+                update = Update.model_validate({"update_id": 3, "widget_query": {
+                    "id": "q", "chat_instance": "test", "type": {"type": "data"}, "data": route,
+                    "message_id": 1, "from": {"id": user, "is_bot": False, "first_name": "Test"},
+                    "chat": {"id": chat, "type": kind},
+                }}, context={"bot": bot})
+                await dispatcher.feed_update(bot, update)
+                reply = session.requests[-1]
+                self.assertIsInstance(reply, AnswerWidgetQuery)
+                if reply.data:
+                    self.assertLessEqual(len(reply.data.encode()), 1024)
+                return json.loads(reply.data) if reply.data else None
+
+            await self.feed_message(dispatcher, bot, 42, "private", 42, "/start")
+            menu = session.requests[-1]
+            self.assertIsInstance(menu, SendWidget)
+            self.assertTrue(menu.allow_queries)
+            self.assertEqual(json.loads(menu.chat_data)["section"], "home")
+            self.assertIsNone(menu.reply_markup)
+            self.assertNotIn("Обновить", menu.html)
+            with patch("dabro_monitor.bot.read_snapshot", return_value=sample()):
+                self.assertEqual((await tap("status"))["section"], "status")
+                self.assertEqual((await tap("vpn"))["section"], "vpn")
+                self.assertEqual((await tap("crafty"))["section"], "crafty")
+                self.assertIsNone(await tap("status", user=99, chat=99))
+                self.assertIsNone(await tap("status", chat=CONFIG.group_chat_id, kind="supergroup"))
+                self.assertIsNone(await tap("act:stop:" + "0" * 36))
+                self.assertIsNone(await tap("invalid"))
+
+            await self.feed_message(dispatcher, bot, CONFIG.group_chat_id, "supergroup", 99, "/start", 17)
+            reply = session.requests[-1]
+            self.assertIsInstance(reply, SendRichMessage)
+            self.assertEqual(reply.ephemeral_message_parameters.receiver_user_id, 99)
+            self.assertEqual(reply.reply_markup.inline_keyboard[-1][0].url, "https://t.me/DabroTestBot?start=menu")
 
     async def test_docker_table_and_logs_only_in_authorized_private_chat(self):
         session = RecordingSession()
@@ -403,7 +447,9 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 ]}
             with patch("dabro_monitor.dashboard.collector_query", side_effect=query) as read:
                 await self.feed_message(dispatcher, bot, 42, "private", 42, "/ps")
-                self.assertIn("<table>", session.requests[-1].rich_message.html)
+                listing = json.loads(session.requests[-1].chat_data)
+                self.assertEqual(listing["targets"], ["container:1234abcdef12"])
+                self.assertEqual(listing["rows"], [["bot", "Работает", "443/tcp"]])
                 await self.feed_message(dispatcher, bot, 99, "private", 99, "/start logs_1234abcdef12")
                 await self.feed_callback(
                     dispatcher, bot, "dash:logs:1234abcdef12", 1, user_id=42,

@@ -12,7 +12,7 @@ from .snapshot import ContainerSummary
 
 DOCKER_SOCKET = Path("/host/docker.sock")
 LOG_BYTES = 64 * 1024
-PAGE_SIZE = 6
+PAGE_SIZE = 3
 CONTAINER_ID = re.compile(r"[0-9a-f]{12}")
 
 
