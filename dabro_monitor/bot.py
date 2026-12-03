@@ -219,6 +219,13 @@ async def poll(bot: Bot, config: MonitorConfig, crafty: CraftyClient | None) -> 
         ))
     except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound):
         LOGGER.warning("Telegram не зарегистрировал команды группы. Доступна кнопка персонального ответа.")
+    snapshot = read_snapshot(config.interval * 3)
+    for _ in range(10):
+        if snapshot and snapshot.lan_ipv4:
+            break
+        await asyncio.sleep(1)
+        snapshot = read_snapshot(config.interval * 3)
+    await notify_group(bot, config.group_chat_id, f"🟢 Мониторинг Dabro запущен\n{format_ip(snapshot)}")
     dispatcher = dispatcher_for(config, crafty)
     alerts: asyncio.Queue[float] = asyncio.Queue(maxsize=1)
     async with asyncio.TaskGroup() as tasks:

@@ -1,12 +1,12 @@
 import asyncio
-import json
+import textwrap
+from itertools import zip_longest
 import re
 import secrets
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html import escape
-from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram import Bot, F, Router
@@ -15,7 +15,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     BufferedInputFile, CallbackQuery, Chat, EphemeralMessageParameters, InlineKeyboardButton,
-    InlineKeyboardMarkup, InputRichMessage, Message, ReplyParameters, WidgetQuery,
+    InlineKeyboardMarkup, Message, ReplyParameters,
 )
 
 from .collector_api import CollectorError, collector_query
@@ -26,15 +26,7 @@ from .render import format_cpu, format_disk, format_ip, format_memory, format_up
 from .snapshot import Snapshot
 
 GROUP_TYPES = {ChatType.GROUP, ChatType.SUPERGROUP}
-WIDGET_HTML = Path(__file__).with_name("status_widget.html").read_text(encoding="utf-8")
-# custom_emoji_id values obtained with getStickerSet("DMJTGWebAicons").
-ICONS = {
-    "status": ("🖥", "5983589445687841895"),
-    "ps": ("🗂", "5985711305560952789"),
-    "crafty": ("🎛", "5987762886884200404"),
-    "vpn": ("🛡", "5985846012915224160"),
-    "logs": ("📜", "5985817541577019490"),
-}
+ICONS = {"home": "🧭", "status": "🖥️", "ps": "📦", "crafty": "🎮", "vpn": "🔐", "logs": "📄"}
 SECTIONS = {"status": "Система", "ps": "Контейнеры", "crafty": "Crafty", "vpn": "VPN"}
 STATE = {
     "running": "Работает", "exited": "Остановлен", "created": "Создан",
@@ -79,60 +71,34 @@ class Page:
     buttons: list[list[InlineKeyboardButton]] = field(default_factory=list)
     targets: list[str] = field(default_factory=list)
 
-    def widget_data(self) -> str:
-        def clipped(value, limit):
-            raw = str(value).encode()
-            return str(value) if len(raw) <= limit else raw[:limit - 3].decode("utf-8", "ignore") + "…"
-
-        actions = [[item.text, item.url or item.callback_data.removeprefix("dash:")]
-                   for group in self.buttons for item in group if not item.url or len(item.url) <= 256]
-        data = {"section": self.section, "title": clipped(self.title, 80), "note": clipped(self.note, 160),
-                "targets": self.targets, "actions": actions}
-        # Preserve action identifiers when long Unicode names approach Telegram's byte limit.
-        for limit in (80, 48, 24):
-            data["rows"] = [[clipped(value, limit) for value in row] for row in self.rows]
-            payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-            if len(payload.encode()) <= 1024:
-                return payload
-        return json.dumps({"section": self.section, "title": SECTIONS.get(self.section, "Dabro"),
-                           "note": "Данные слишком велики для виджета."}, ensure_ascii=False)
-
-    def plain(self) -> str:
-        return "\n".join(filter(None, (
-            f"Dabro · {self.title}", self.note,
-            *(" · ".join(row) for row in self.rows),
-        )))
-
-    def rich(self, icons: bool) -> InputRichMessage:
-        title = escape(f"Dabro · {self.title}")
-        html = f"<h3>{title}</h3>"
-        if self.section in ICONS:
-            glyph, emoji_id = ICONS[self.section]
-            icon = f'<tg-emoji emoji-id="{emoji_id}">{glyph}</tg-emoji>' if icons else glyph
-            html = f"<h3>{icon} {title}</h3>"
+    def text(self) -> str:
+        lines = [f"{ICONS[self.section]}  {escape(self.title)}"]
         if self.note:
-            html += f"<p>{escape(self.note)}</p>"
-        if self.headings and self.rows:
-            cells = "".join(f"<th>{escape(value)}</th>" for value in self.headings)
-            html += f"<table><tr>{cells}</tr>"
-            for row in self.rows:
-                html += "<tr>" + "".join(f"<td>{escape(str(value))}</td>" for value in row) + "</tr>"
-            html += "</table>"
-        else:
-            html += "".join(
-                f"<p><b>{escape(row[0])}</b> · {escape(row[1])}</p>" for row in self.rows
-            )
-        return InputRichMessage(html=html)
+            lines.append(escape(self.note))
+        if self.section == "ps" and self.headings:
+            # Wrap long cells while keeping columns aligned on narrow screens.
+            table = []
+            widths = (15, 10, 9)
+            for row in [self.headings, *self.rows]:
+                cells = [textwrap.wrap(str(cell), width) or [""] for cell, width in zip(row, widths)]
+                for parts in zip_longest(*cells, fillvalue=""):
+                    table.append(" ".join(value.ljust(width) for value, width in zip(parts, widths)).rstrip())
+                if row == self.headings:
+                    table.append("─" * (sum(widths) + 2))
+            lines.append("<pre>" + escape("\n".join(table)) + "</pre>")
+        elif self.rows:
+            lines.append("\n".join(escape(" · ".join(row)) for row in self.rows))
+        return "\n\n".join(lines)
 
 
 def button(label: str, route: str, icon: str = "", style: str | None = None) -> InlineKeyboardButton:
     return InlineKeyboardButton(
-        text=label, callback_data="dash:" + route,
-        icon_custom_emoji_id=ICONS[icon][1] if icon else None, style=style,
+        text=(ICONS[icon] + " " if icon else "") + label, callback_data="dash:" + route,
+        style=style,
     )
 
 
-def keyboard(page: Page, icons: bool) -> InlineKeyboardMarkup:
+def keyboard(page: Page) -> InlineKeyboardMarkup:
     if page.section == "home":
         rows = [[button(SECTIONS[name], name, name) for name in pair]
                 for pair in (("status", "ps"), ("crafty", "vpn"))]
@@ -144,15 +110,6 @@ def keyboard(page: Page, icons: bool) -> InlineKeyboardMarkup:
         rows.append([button(SECTIONS[page.section], page.section), button("Меню", "home")]
                     if page.section in SECTIONS and page.title != SECTIONS[page.section]
                     else [button("Меню", "home")])
-    if not icons:
-        alternatives = {emoji_id: glyph for glyph, emoji_id in ICONS.values()}
-        rows = [[
-            item.model_copy(update={
-                "icon_custom_emoji_id": None,
-                "text": f"{alternatives[item.icon_custom_emoji_id]} {item.text}",
-            }) if item.icon_custom_emoji_id else item
-            for item in row
-        ] for row in rows]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -296,10 +253,10 @@ class Dashboard:
         section = {"container": "ps", "mc": "crafty"}.get(section, section)
         try:
             if section == "home":
-                page = Page("Меню", "home")
+                page = Page("Dabro", "home")
                 if chat.type in GROUP_TYPES:
                     me = await bot.me()
-                    page.buttons = [[InlineKeyboardButton(text="Виджет в личке", url=f"https://t.me/{me.username}?start=menu")]]
+                    page.buttons = [[InlineKeyboardButton(text="Меню в личке", url=f"https://t.me/{me.username}?start=menu")]]
                 return page
             if section == "status":
                 return self.status_page()
@@ -336,7 +293,7 @@ class Dashboard:
                 if launcher == "home":
                     me = await bot.me()
                     return await message.answer("Dabro", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                        InlineKeyboardButton(text="Виджет в личке", url=f"https://t.me/{me.username}?start=menu"),
+                        InlineKeyboardButton(text="Меню в личке", url=f"https://t.me/{me.username}?start=menu"),
                         button("Меню в группе", "home"),
                     ]]))
                 return await message.answer(
@@ -349,35 +306,19 @@ class Dashboard:
             if message.is_topic_message:
                 target["message_thread_id"] = message.message_thread_id
 
-        for icons in (True, False):
-            markup = keyboard(page, icons)
+        payload = dict(text=page.text(), parse_mode="HTML", reply_markup=keyboard(page))
+        if callback and self.private(message.chat, user) and message.text:
             try:
-                if callback and self.private(message.chat, user) and not message.widget:
-                    edit = {"chat_id": message.chat.id, "message_id": message.message_id}
-                    return await bot.edit_message_text(**edit, rich_message=page.rich(icons), reply_markup=markup)
-                return await bot.send_rich_message(**target, rich_message=page.rich(icons), reply_markup=markup)
-            except FORMAT_ERRORS as error:
+                return await bot.edit_message_text(chat_id=message.chat.id, message_id=message.message_id, **payload)
+            except TelegramBadRequest as error:
                 if "message is not modified" in str(error).lower():
-                    return None
-        try:
-            return await bot.send_message(**target, text=page.plain(), reply_markup=keyboard(page, False))
-        except FORMAT_ERRORS:
-            if message.chat.type not in GROUP_TYPES:
-                raise
-            return None
+                    return
+        return await bot.send_message(**target, **payload)
 
     async def show(self, message: Message, user: int, route: str, callback: CallbackQuery | None = None):
         if message.chat.type in GROUP_TYPES and not callback and not message.ephemeral_message_id:
             return await self.send_page(message, user, Page(SECTIONS.get(route, "Система"), route))
         page = await self.page(route, message.chat, user, message.bot)
-        if self.private(message.chat, user):
-            try:
-                return await message.bot.send_widget(
-                    chat_id=message.chat.id, message_thread_id=message.message_thread_id,
-                    html=WIDGET_HTML, allow_queries=True, chat_data=page.widget_data(),
-                )
-            except FORMAT_ERRORS:
-                pass
         return await self.send_page(message, user, page, callback)
 
     async def logs(self, chat: Chat, bot: Bot, user: int, identity: str, thread_id: int | None = None):
@@ -448,13 +389,7 @@ class Dashboard:
             self.crafty_busy.discard(pending.server)
         page = await self.page("mc:" + pending.server, message.chat, user, message.bot)
         page.note = "Crafty принял команду. Ниже показано текущее состояние."
-        try:
-            return await message.bot.edit_message_text(
-                chat_id=message.chat.id, message_id=message.message_id,
-                rich_message=page.rich(False), reply_markup=keyboard(page, False),
-            )
-        except FORMAT_ERRORS:
-            return await message.edit_text(page.plain(), reply_markup=keyboard(page, False))
+        return await message.edit_text(page.text(), parse_mode="HTML", reply_markup=keyboard(page))
 
     def router(self) -> Router:
         router = Router()
@@ -486,28 +421,5 @@ class Dashboard:
                 return await self.confirm(message, user, operation, parts[1])
             if operation in ("home", *SECTIONS, "container", "mc") and (operation not in ("container", "mc") or len(parts) == 2):
                 return await self.show(message, user, route, query)
-
-        @router.widget_query()
-        async def navigate_widget(query: WidgetQuery, bot: Bot):
-            user, chat, route = query.from_user.id, query.chat, query.data
-            if chat is None or not self.private(chat, user) or query.message_id is None or query.type.type != "data":
-                return await bot.answer_widget_query(query.id)
-            if route == "status:refresh":  # Widgets already sent keep their original HTML.
-                data = json.dumps(snapshot_data(self.read_metrics()), ensure_ascii=False)
-            elif route in SECTIONS or re.fullmatch(
-                r"ps:(?:all|running):[0-9]{1,8}|crafty:[0-9]{1,8}|container:[0-9a-f]{12}|mc:[0-9a-f-]{36}", route
-            ):
-                page = await self.page(route, chat, user, bot)
-                data = page.widget_data()
-            elif re.fullmatch(r"logs:[0-9a-f]{12}", route):
-                await self.logs(chat, bot, user, route.split(":")[1])
-                data = json.dumps({"notice": "Ответ в чате"}, ensure_ascii=False)
-            elif re.fullmatch(r"act:(?:start|stop|restart):[0-9a-f-]{36}", route) and user in self.config.crafty.operators:
-                _, action, identity = route.split(":")
-                await self.prompt_action(chat, bot, user, action, identity)
-                data = json.dumps({"notice": "Ответ в чате"}, ensure_ascii=False)
-            else:
-                data = None
-            return await bot.answer_widget_query(query.id, data=data)
 
         return router

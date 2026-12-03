@@ -27,7 +27,6 @@ from dabro_monitor.collector import (
 )
 from dabro_monitor.config import CraftyConfig, MonitorConfig, RebootConfig
 from dabro_monitor.docker_metrics import decode_logs, docker_ps
-from dabro_monitor.dashboard import WIDGET_HTML
 from dabro_monitor.render import format_status
 from dabro_monitor.reboot import request_reboot
 from dabro_monitor.snapshot import Snapshot, read_snapshot, write_snapshot
@@ -358,81 +357,30 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("192.168.1.20", session.messages[1][1])
         self.assertIn("/status", session.messages[2][1])
 
-    async def test_poll_start_has_no_startup_message_and_registers_ephemeral_commands(self):
+    async def test_poll_start_has_startup_message_and_registers_ephemeral_commands(self):
         bot = AsyncMock()
         dispatcher = AsyncMock()
         with patch("dabro_monitor.bot.dispatcher_for", return_value=dispatcher), patch(
             "dabro_monitor.bot.watch_temperature", new_callable=AsyncMock,
         ), patch("dabro_monitor.bot.deliver_alerts", new_callable=AsyncMock):
-            await poll(bot, CONFIG, None)
-        bot.send_message.assert_not_awaited()
+            with patch("dabro_monitor.bot.read_snapshot", return_value=sample()):
+                await poll(bot, CONFIG, None)
+        bot.send_message.assert_awaited_once_with(CONFIG.group_chat_id, "🟢 Мониторинг Dabro запущен\nLAN IPv4: 192.168.1.20")
         self.assertEqual(bot.set_my_commands.await_count, 2)
         commands = bot.set_my_commands.await_args.args[0]
         self.assertTrue(all(command.is_ephemeral for command in commands))
 
-    async def test_widget_and_ephemeral_status_payloads(self):
+    async def test_plain_menu_and_ephemeral_status(self):
         session = RecordingSession()
         async with session:
             bot = Bot(TEST_TOKEN, session=session)
             dispatcher = dispatcher_for(CONFIG)
-            with patch("dabro_monitor.bot.read_snapshot", return_value=sample()):
-                await self.feed_message(dispatcher, bot, 42, "private", 42, "/status")
-                widget = session.requests[-1]
-                self.assertIsInstance(widget, SendWidget)
-                self.assertIn(["LAN IPv4", "192.168.1.20"], json.loads(widget.chat_data)["rows"])
-                self.assertIsNone(widget.caption)
-                self.assertIsNone(widget.reply_markup)
-                self.assertLessEqual(len(WIDGET_HTML.encode()), 32768)
-                self.assertLessEqual(len(zlib.compress(WIDGET_HTML.encode(), 9)), 4096)
-                await self.feed_message(
-                    dispatcher, bot, CONFIG.group_chat_id, "supergroup", 99, "/status", 17,
-                )
-                rich = session.requests[-1]
-                self.assertIsInstance(rich, SendRichMessage)
-                self.assertEqual(rich.reply_parameters.ephemeral_message_id, 17)
-                self.assertEqual(rich.ephemeral_message_parameters.receiver_user_id, 99)
-                self.assertIn("5983589445687841895", rich.rich_message.html)
-
-    async def test_main_widget_navigation_and_access(self):
-        session = RecordingSession()
-        async with session:
-            bot = Bot(TEST_TOKEN, session=session)
-            dispatcher = dispatcher_for(CONFIG)
-
-            async def tap(route, user=42, chat=42, kind="private"):
-                update = Update.model_validate({"update_id": 3, "widget_query": {
-                    "id": "q", "chat_instance": "test", "type": {"type": "data"}, "data": route,
-                    "message_id": 1, "from": {"id": user, "is_bot": False, "first_name": "Test"},
-                    "chat": {"id": chat, "type": kind},
-                }}, context={"bot": bot})
-                await dispatcher.feed_update(bot, update)
-                reply = session.requests[-1]
-                self.assertIsInstance(reply, AnswerWidgetQuery)
-                if reply.data:
-                    self.assertLessEqual(len(reply.data.encode()), 1024)
-                return json.loads(reply.data) if reply.data else None
-
             await self.feed_message(dispatcher, bot, 42, "private", 42, "/start")
             menu = session.requests[-1]
-            self.assertIsInstance(menu, SendWidget)
-            self.assertTrue(menu.allow_queries)
-            self.assertEqual(json.loads(menu.chat_data)["section"], "home")
-            self.assertIsNone(menu.reply_markup)
-            self.assertNotIn("Обновить", menu.html)
-            with patch("dabro_monitor.bot.read_snapshot", return_value=sample()):
-                self.assertEqual((await tap("status"))["section"], "status")
-                self.assertEqual((await tap("vpn"))["section"], "vpn")
-                self.assertEqual((await tap("crafty"))["section"], "crafty")
-                self.assertIsNone(await tap("status", user=99, chat=99))
-                self.assertIsNone(await tap("status", chat=CONFIG.group_chat_id, kind="supergroup"))
-                self.assertIsNone(await tap("act:stop:" + "0" * 36))
-                self.assertIsNone(await tap("invalid"))
-
-            await self.feed_message(dispatcher, bot, CONFIG.group_chat_id, "supergroup", 99, "/start", 17)
-            reply = session.requests[-1]
-            self.assertIsInstance(reply, SendRichMessage)
-            self.assertEqual(reply.ephemeral_message_parameters.receiver_user_id, 99)
-            self.assertEqual(reply.reply_markup.inline_keyboard[-1][0].url, "https://t.me/DabroTestBot?start=menu")
+            self.assertIsInstance(menu, SendMessage)
+            self.assertEqual(len(menu.reply_markup.inline_keyboard), 2)
+            await self.feed_message(dispatcher, bot, CONFIG.group_chat_id, "supergroup", 99, "/status", 17)
+            self.assertEqual(session.requests[-1].ephemeral_message_parameters.receiver_user_id, 99)
 
     async def test_docker_table_and_logs_only_in_authorized_private_chat(self):
         session = RecordingSession()
@@ -447,9 +395,10 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
                 ]}
             with patch("dabro_monitor.dashboard.collector_query", side_effect=query) as read:
                 await self.feed_message(dispatcher, bot, 42, "private", 42, "/ps")
-                listing = json.loads(session.requests[-1].chat_data)
-                self.assertEqual(listing["targets"], ["container:1234abcdef12"])
-                self.assertEqual(listing["rows"], [["bot", "Работает", "443/tcp"]])
+                listing = session.requests[-1]
+                self.assertIn("<pre>", listing.text)
+                self.assertIn("443/tcp", listing.text)
+                self.assertEqual(listing.reply_markup.inline_keyboard[0][0].callback_data, "dash:container:1234abcdef12")
                 await self.feed_message(dispatcher, bot, 99, "private", 99, "/start logs_1234abcdef12")
                 await self.feed_callback(
                     dispatcher, bot, "dash:logs:1234abcdef12", 1, user_id=42,
